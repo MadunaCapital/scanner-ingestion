@@ -152,3 +152,28 @@ async def test_run_scraper_loop_writes_an_error_heartbeat_and_keeps_going_when_p
     assert heartbeat.status == "ok"
     assert heartbeat.events_published_this_cycle == 1
     assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_request_for_this_bookmaker_wakes_the_scraper():
+    import asyncio
+
+    from schemas import REFRESH_REQUEST_CHANNEL, RefreshRequest
+
+    from ingestion.raw_publisher import listen_for_refresh_requests
+
+    redis = fakeredis_aioredis.FakeRedis(decode_responses=True)
+    scraper = _FakeScraper(batches=[])
+    task = asyncio.create_task(listen_for_refresh_requests(scraper, redis))
+    try:
+        await asyncio.sleep(0.1)
+        now = datetime.now(timezone.utc)
+        await redis.publish(REFRESH_REQUEST_CHANNEL, RefreshRequest(bookmaker_id="other_bookie", arb_id="x", requested_at=now).model_dump_json())
+        await asyncio.sleep(0.1)
+        assert not scraper._refresh_event().is_set()
+
+        await redis.publish(REFRESH_REQUEST_CHANNEL, RefreshRequest(bookmaker_id="fake_bookie", arb_id="x", requested_at=now).model_dump_json())
+        await asyncio.sleep(0.1)
+        assert scraper._refresh_event().is_set()
+    finally:
+        task.cancel()

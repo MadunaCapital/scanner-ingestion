@@ -7,11 +7,19 @@ the publishing mechanics are identical regardless of which bookmaker or
 scraping method produced the OddsEvents.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
 from redis.asyncio import Redis
-from schemas import RAW_ODDS_CHANNEL, OddsEvent, ScraperHeartbeat, heartbeat_key
+from schemas import (
+    RAW_ODDS_CHANNEL,
+    REFRESH_REQUEST_CHANNEL,
+    OddsEvent,
+    RefreshRequest,
+    ScraperHeartbeat,
+    heartbeat_key,
+)
 
 from ingestion.base_scraper import BaseScraper
 
@@ -65,6 +73,42 @@ async def _write_heartbeat(
         logger.exception("%s: failed to write heartbeat", bookmaker_id)
 
 
+RESUBSCRIBE_DELAY_SECONDS = 5.0
+
+
+async def listen_for_refresh_requests(scraper: BaseScraper, redis: Redis) -> None:
+    """Wakes this scraper's poll loop early whenever the engine asks for
+    this bookmaker to be read again (scanner-engine's confirmation step).
+    Optional by nature: if Redis drops, the scraper simply keeps its normal
+    interval until the subscription comes back."""
+    while True:
+        pubsub = None
+        try:
+            pubsub = redis.pubsub()
+            await pubsub.subscribe(REFRESH_REQUEST_CHANNEL)
+            async for message in pubsub.listen():
+                if message.get("type") != "message":
+                    continue
+                try:
+                    request = RefreshRequest.model_validate_json(message["data"])
+                except Exception:
+                    logger.warning("%s: skipping malformed refresh request", scraper.bookmaker_id)
+                    continue
+                if request.bookmaker_id == scraper.bookmaker_id:
+                    scraper.request_refresh()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("%s: refresh-request subscription dropped; retrying", scraper.bookmaker_id)
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+        await asyncio.sleep(RESUBSCRIBE_DELAY_SECONDS)
+
+
 async def run_scraper_loop(scraper: BaseScraper, redis: Redis, **poll_kwargs) -> None:
     """Drives scraper.poll() forever, publishes each batch of events to
     Redis, and writes a `heartbeat:{bookmaker_id}` key (see scanner-schemas'
@@ -82,6 +126,18 @@ async def run_scraper_loop(scraper: BaseScraper, redis: Redis, **poll_kwargs) ->
     interval_seconds = poll_kwargs.get("interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS)
     ttl_seconds = interval_seconds * HEARTBEAT_TTL_MULTIPLIER
 
+    refresh_task = asyncio.create_task(listen_for_refresh_requests(scraper, redis))
+    try:
+        await _publish_cycles(scraper, redis, ttl_seconds, poll_kwargs)
+    finally:
+        refresh_task.cancel()
+        try:
+            await refresh_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _publish_cycles(scraper: BaseScraper, redis: Redis, ttl_seconds: float, poll_kwargs: dict) -> None:
     async for events in scraper.poll(**poll_kwargs):
         try:
             if events:

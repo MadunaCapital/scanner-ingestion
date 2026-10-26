@@ -5,8 +5,15 @@ a scraper that starts returning stale data should stop feeding the engine
 rather than let it generate false-positive arbs.
 """
 
+import asyncio
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
+
+# A refresh request (see raw_publisher.listen_for_refresh_requests) can
+# start a cycle early, but never sooner than this after the previous cycle
+# started -- however many arbs ask, a bookmaker is read at most this often.
+MIN_SECONDS_BETWEEN_CYCLES = 15.0
 
 
 class StaleDataError(Exception):
@@ -27,6 +34,37 @@ class BaseScraper(ABC):
         schema (see scanner-schemas). A list because bookmaker feeds are bulk
         endpoints returning many events/markets/odds in one response, not one
         event per call. Implemented per-adapter."""
+
+    def request_refresh(self) -> None:
+        """Ends the current wait between poll cycles early, so the next
+        cycle starts now (subject to MIN_SECONDS_BETWEEN_CYCLES)."""
+        self._refresh_event().set()
+
+    async def wait_for_next_cycle(self, interval_seconds: float) -> None:
+        """What each scraper's poll() awaits between cycles instead of a
+        plain asyncio.sleep: the same interval, unless request_refresh()
+        cuts it short."""
+        event = self._refresh_event()
+        try:
+            await asyncio.wait_for(event.wait(), timeout=interval_seconds)
+        except asyncio.TimeoutError:
+            pass
+        else:
+            last = getattr(self, "_cycle_started_at", None)
+            if last is not None:
+                remaining = MIN_SECONDS_BETWEEN_CYCLES - (time.monotonic() - last)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+        event.clear()
+        self._cycle_started_at = time.monotonic()
+
+    def _refresh_event(self) -> asyncio.Event:
+        # Created lazily: subclasses don't call a base __init__, and the
+        # Event must belong to the running loop.
+        event = getattr(self, "_refresh", None)
+        if event is None:
+            event = self._refresh = asyncio.Event()
+        return event
 
     def check_freshness(self, scraped_at: datetime) -> None:
         age = datetime.now(timezone.utc) - scraped_at
