@@ -16,6 +16,14 @@ from datetime import datetime, timedelta, timezone
 MIN_SECONDS_BETWEEN_CYCLES = 15.0
 
 
+def seconds_until_next_tick(interval_seconds: float, now: float | None = None) -> float:
+    """Seconds from now to the next wall-clock multiple of interval_seconds."""
+    if interval_seconds <= 0:
+        return 0.0
+    now = time.time() if now is None else now
+    return interval_seconds - (now % interval_seconds)
+
+
 class StaleDataError(Exception):
     """Raised when scraped data is older than the freshness threshold."""
 
@@ -42,11 +50,19 @@ class BaseScraper(ABC):
 
     async def wait_for_next_cycle(self, interval_seconds: float) -> None:
         """What each scraper's poll() awaits between cycles instead of a
-        plain asyncio.sleep: the same interval, unless request_refresh()
-        cuts it short."""
+        plain asyncio.sleep: until the next multiple of interval_seconds on
+        the wall clock, unless request_refresh() cuts it short.
+
+        Aligning to the wall clock (every container's clock is NTP-synced)
+        makes every bookmaker's cycle start at the same instants -- :00,
+        :45, :30 ... -- so the two legs of an arb are read seconds apart
+        instead of anywhere up to a whole interval apart. In the 17-day
+        dataset that gap was a median 33 s, and the wider it was the more
+        likely the "arb" was a stale price, not a real one."""
         event = self._refresh_event()
+        timeout = seconds_until_next_tick(interval_seconds)
         try:
-            await asyncio.wait_for(event.wait(), timeout=interval_seconds)
+            await asyncio.wait_for(event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
             pass
         else:
